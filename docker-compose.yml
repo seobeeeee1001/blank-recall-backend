@@ -1,0 +1,133 @@
+# MVP 운영 배포 스택: ECR 앱 이미지 + Caddy(TLS 종단).
+name: blank-recall
+
+services:
+  app:
+    # remote-deploy.sh가 검증된 ECR SHA URI를 .env의 APP_IMAGE에 기록한다.
+    image: ${APP_IMAGE:?APP_IMAGE must be an immutable ECR SHA image}
+    restart: unless-stopped
+    # 관측 큐 drain 최대 15초 뒤 Next.js 종료가 이어질 시간을 확보한다.
+    stop_grace_period: 30s
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # 시크릿·설정은 .env.production 에서 주입(SCRUM-155에서 SSM으로부터 생성).
+    env_file:
+      - .env.production
+    environment:
+      # 구조화 로그는 CloudWatch Agent가 호스트에서 tail한다. release는 ECR SHA 태그다.
+      OBSERVABILITY_LOG_PATH: /data/logs/app.jsonl
+      # 분석 run 로그(run.json)는 S3 runs/ 아래에 쓰고 서버 디스크에는 남기지 않는다 — 보관은 버킷
+      # 수명 주기 규칙 90일(2026-10-16, lib/analysis/runLogStore.ts). 사진은 복사하지 않고 job 입력 키만 적는다.
+      RUNS_PREFIX: runs/
+      # observation:report 의 출력 위치(RUNS_DIR 옆 observation/)와 2026-10-16 이전 run 폴더의 자리.
+      RUNS_DIR: /data/logs/runs
+      RELEASE_SHA: ${APP_RELEASE_SHA:-unknown}
+      # 분석 실행기의 자리 이름(jobRunner.ts getAnalysisRunnerSlot). 배포가 컨테이너를 새로 만들어도 같아서, 새 앱이
+      # 기동할 때 이 자리의 이전 앱이 남긴 running job 을 임대 만료를 기다리지 않고 바로 되돌린다.
+      ANALYSIS_RUNNER_SLOT: app
+      # LLM 프록시 사이드카 주소(SCRUM-521). 앱이 실제로 이 경로를 타는지는 SSM 의
+      # ANALYSIS_PROVIDER 가 정한다. 키는 .env.production 의 LITELLM_MASTER_KEY.
+      LITELLM_BASE_URL: http://litellm:4000
+    # 호스트 /data(EBS gp3, xfs) → 컨테이너 /data. 앱 로그·분석 run 로그·(전환 전) SQLite 파일. DB는 RDS(DATABASE_URL, SCRUM-324).
+    volumes:
+      - /data:/data
+      # Google 서비스 계정 JSON 키(읽기전용 마운트) — Cloud Vision OCR(OCR_PROVIDER=cloud-vision)용. 프록시는 쓰지 않는다.
+      # 호스트에 미리 두고(예: /srv/app/secrets/vertex-sa.json)
+      # GOOGLE_APPLICATION_CREDENTIALS 를 /run/secrets/vertex-sa.json 로 맞춘다.
+      - /srv/app/secrets/vertex-sa.json:/run/secrets/vertex-sa.json:ro
+    expose:
+      - "3000"
+    healthcheck:
+      # 컨테이너 자체의 Node로 검사하므로 curl 패키지를 이미지에 추가할 필요가 없다.
+      # entrypoint의 db:migrate가 끝나고 Next.js가 응답해야 healthy가 된다.
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/api/health/live').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+      start_period: 20s
+
+  # LLM 프록시 사이드카(SCRUM-521). 앱은 http://litellm:4000 으로만 보내고, 프록시가
+  # Anthropic·OpenAI 직행 그룹으로 보낸다(폴백 순서는 앱이 정한다)
+  # (설정: infra/litellm/config.yaml, 런북: docs/runbooks/litellm.md).
+  # 외부 노출 없음(expose 만). remote-deploy.sh 가 app 보다 먼저 띄우고 healthy 를 기다린다.
+  # env 는 .env.production 에서 프록시가 쓰는 키만 추린 .env.litellm — 서드파티 이미지에
+  # DB·카카오·세션 비밀을 주지 않는다. app 은 이 서비스에 depends_on 을 걸지 않는다:
+  # LITELLM_MASTER_KEY 가 없으면 프록시를 띄우지 않고, 배포는 --no-deps 로 서비스별로 올린다.
+  litellm:
+    image: ghcr.io/berriai/litellm:v1.100.0
+    restart: unless-stopped
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    # stdout JSON 로그를 도커 awslogs 드라이버가 CloudWatch 로 직접 보낸다(인스턴스 역할의
+    # CloudWatchAgentServerPolicy, 키 없음). 로그 그룹 보관 14일은 provision-observability.sh 가 건다.
+    # `docker compose logs litellm` 은 도커 dual logging 으로 계속 된다.
+    logging:
+      driver: awslogs
+      options:
+        awslogs-region: ap-northeast-2
+        awslogs-group: /app/prod/litellm
+        awslogs-stream: litellm
+        awslogs-create-group: "true"
+        mode: non-blocking
+    env_file:
+      - .env.litellm
+    volumes:
+      - ./infra/litellm/config.yaml:/app/config.yaml:ro
+    expose:
+      - "4000"
+    # app 과 같은 호스트에 산다. 넘치면 프록시만 죽고(restart) app 은 남는다.
+    # 상한은 실측으로 정한다(SCRUM-574, 09-14): v1.100.0 은 측정 트래픽 3일 뒤 anon RSS 882MiB 로 평시
+    # 900MB 를 쓴다 — 512m 은 기동 직후 OOM 으로 죽어 dev 배포가 crash loop 로 멈췄다. 1200m = 평시 + 300MB.
+    # 1200m 도 운영에서는 모자랐다(10-13 dmesg): 10-10 에 2번, 10-12 에 1번 anon RSS 약 1.21GiB 에서
+    # cgroup OOM 으로 죽었다 — job 동시 실행이 2일 때다. 10-13 에 운영을 t3.xlarge(16GiB)로 올리고
+    # 동시 실행을 12로 늘린 뒤 2시간 동안 1.0 → 1.81GiB 까지 늘었다가 1.65~1.79GiB 에서 오르내렸다(분당 구조화 약 2건).
+    # 4000m = 관측 최대의 약 2배. 4GiB 호스트로 되돌리면 1200m 로 같이 내린다.
+    # 호스트 여유는 swap 안전망(aws-infra §6)과 free -m 으로 본다.
+    mem_limit: 4000m
+    healthcheck:
+      # 이미지에 curl 이 없어 파이썬으로 검사한다. liveliness 는 실제 LLM 호출을 만들지 않는다.
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness',timeout=3).status==200 else 1)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # 발급받은 Let's Encrypt 인증서를 볼륨에 보존(재배포 시 재발급/레이트리밋 회피).
+      - caddy_data:/data
+      - caddy_config:/config
+      # JSON access log를 호스트에 남겨 CloudWatch Agent가 수집한다.
+      - /data/logs/caddy:/var/log/caddy
+    depends_on:
+      app:
+        condition: service_healthy
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,13 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": [
+    "tests/**/*.test.ts",
+    "tests/fixtures/*.fixture.ts",
+    "scripts/**/*.{ts,mts,mjs,js}"
+  ],
+  "project": ["**/*.{ts,tsx,mts,mjs,js}"],
+  "ignore": ["docs/figma/**"],
+  "ignoreIssues": {
+    "lib/analysis/**": ["exports", "types"]
+  }
+}

@@ -1,0 +1,38 @@
+# www → apex 로 정규화(카카오 콜백·APP_URL 을 apex 하나로 고정).
+www.example.com {
+	redir https://example.com{uri} permanent
+}
+
+example.com {
+	encode zstd gzip
+
+	# 카카오 OAuth 콜백의 code(일회용 자격증명)가 access log에 남지 않게 스킵.
+	@oauth_callback path /api/auth/kakao/callback
+	log_skip @oauth_callback
+	# 빌드 산출물·폰트·이미지의 성공 접근 로그는 장애 원인 분석 가치가 낮다.
+	@static_assets path /_next/static/* /fonts/* /owl/* /demo/* /favicon.ico
+	log_skip @static_assets
+
+	log {
+		output file /var/log/caddy/access.log {
+			roll_size 10MiB
+			roll_keep 7
+			roll_keep_for 168h
+		}
+		format json
+	}
+	# Caddy access log와 앱 JSON 로그가 같은 id로 연결되게 한다.
+	log_append request_id {http.request.uuid}
+
+	# 앱으로 프록시. Caddy reverse_proxy 는 기본적으로 응답 바디 타임아웃이 없어
+	# 수십 초 걸리는 채점(LLM 2단계) 요청도 끊기지 않는다.
+	reverse_proxy app:3000 {
+		header_up X-Request-Id {http.request.uuid}
+		header_down X-Request-Id {http.request.uuid}
+		# 배포로 앱 컨테이너를 교체하는 몇 초 동안 app:3000 에 붙지 못하면 502 대신
+		# 붙을 때까지 다시 시도한다(결제·주문 POST 도 본문째 재전송된다). 앱이 이미
+		# 응답을 시작한 요청은 재시도하지 않으니 채점 같은 긴 요청과는 무관하다.
+		lb_try_duration 30s
+		lb_try_interval 250ms
+	}
+}

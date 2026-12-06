@@ -1,0 +1,212 @@
+# 원본 경로: .github/workflows/deploy.yml (공개 레포에서 실행되지 않도록 옮겼고, 계정과 자원 식별자는 가짜 값입니다)
+name: Deploy
+
+# main에 반영되면(= dev→main 승격) 운영 EC2로 자동 배포한다.
+# workflow_dispatch: Actions 탭의 "Run workflow" 버튼으로 수동 재배포도 가능
+# (build_only=true이면 이미지 build/push까지만 검증하고 EC2는 건드리지 않는다).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      build_only:
+        description: ECR 이미지까지만 만들고 EC2 배포는 건너뛴다
+        required: false
+        type: boolean
+        default: false
+
+# 배포는 중간에 취소하지 않고, 동시에 하나만 돈다.
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
+permissions:
+  id-token: write # OIDC로 AWS 역할 assume
+  contents: read
+
+env:
+  AWS_REGION: ap-northeast-2
+  ECR_REGISTRY: 123456789012.dkr.ecr.ap-northeast-2.amazonaws.com
+  ECR_REPOSITORY: app
+
+jobs:
+  build-image:
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    outputs:
+      image_uri: ${{ steps.image.outputs.uri }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Configure AWS credentials (OIDC, keyless)
+        uses: aws-actions/configure-aws-credentials@v6.2.3
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/app-gha-deploy
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolve immutable image tag
+        id: image
+        shell: bash
+        run: |
+          set -euo pipefail
+          image_uri="${ECR_REGISTRY}/${ECR_REPOSITORY}:${GITHUB_SHA}"
+          echo "uri=$image_uri" >> "$GITHUB_OUTPUT"
+
+          image_count=$(aws ecr batch-get-image \
+            --repository-name "$ECR_REPOSITORY" \
+            --image-ids "imageTag=$GITHUB_SHA" \
+            --query 'length(images)' \
+            --output text)
+          if [[ "$image_count" == "1" ]]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Immutable image already exists; reusing $image_uri"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Read public build configuration
+        if: steps.image.outputs.exists != 'true'
+        id: build-config
+        shell: bash
+        run: |
+          set -euo pipefail
+          amplitude_key=$(aws ssm get-parameter \
+            --name /app/prod/env/NEXT_PUBLIC_AMPLITUDE_API_KEY \
+            --with-decryption \
+            --query 'Parameter.Value' \
+            --output text)
+          if [[ -z "$amplitude_key" || "$amplitude_key" == "None" ]]; then
+            echo "::error::NEXT_PUBLIC_AMPLITUDE_API_KEY is empty"
+            exit 1
+          fi
+          echo "::add-mask::$amplitude_key"
+          printf 'amplitude_api_key=%s\n' "$amplitude_key" >> "$GITHUB_OUTPUT"
+          meta_pixel_id=$(aws ssm get-parameter \
+            --name /app/prod/env/NEXT_PUBLIC_META_PIXEL_ID \
+            --with-decryption \
+            --query 'Parameter.Value' \
+            --output text)
+          if [[ -z "$meta_pixel_id" || "$meta_pixel_id" == "None" ]]; then
+            echo "::error::NEXT_PUBLIC_META_PIXEL_ID is empty"
+            exit 1
+          fi
+          echo "::add-mask::$meta_pixel_id"
+          printf 'meta_pixel_id=%s\n' "$meta_pixel_id" >> "$GITHUB_OUTPUT"
+          # 채널톡 플러그인 키(SCRUM-372) — 같은 규칙: 빌드 시 번들에 박히므로 여기서 읽는다.
+          # 비어 있으면 운영에서 "의견 보내기"가 조용히 사라지므로 Amplitude 처럼 실패시킨다.
+          channel_key=$(aws ssm get-parameter \
+            --name /app/prod/env/NEXT_PUBLIC_CHANNEL_PLUGIN_KEY \
+            --with-decryption \
+            --query 'Parameter.Value' \
+            --output text)
+          if [[ -z "$channel_key" || "$channel_key" == "None" ]]; then
+            echo "::error::NEXT_PUBLIC_CHANNEL_PLUGIN_KEY is empty"
+            exit 1
+          fi
+          echo "::add-mask::$channel_key"
+          printf 'channel_plugin_key=%s\n' "$channel_key" >> "$GITHUB_OUTPUT"
+          kichul_channel_key=$(aws ssm get-parameter \
+            --name /app/prod/env/NEXT_PUBLIC_KICHUL_CHANNEL_PLUGIN_KEY \
+            --with-decryption \
+            --query 'Parameter.Value' \
+            --output text)
+          if [[ -z "$kichul_channel_key" || "$kichul_channel_key" == "None" ]]; then
+            echo "::error::NEXT_PUBLIC_KICHUL_CHANNEL_PLUGIN_KEY is empty"
+            exit 1
+          fi
+          echo "::add-mask::$kichul_channel_key"
+          printf 'kichul_channel_plugin_key=%s\n' "$kichul_channel_key" >> "$GITHUB_OUTPUT"
+
+
+      - name: Login to Amazon ECR
+        if: steps.image.outputs.exists != 'true'
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        if: steps.image.outputs.exists != 'true'
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build and push linux/amd64 image
+        if: steps.image.outputs.exists != 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.image.outputs.uri }}
+          build-args: |
+            NEXT_PUBLIC_ANALYTICS_ENV=production
+            NEXT_PUBLIC_AMPLITUDE_API_KEY=${{ steps.build-config.outputs.amplitude_api_key }}
+            NEXT_PUBLIC_META_PIXEL_ID=${{ steps.build-config.outputs.meta_pixel_id }}
+            NEXT_PUBLIC_CHANNEL_PLUGIN_KEY=${{ steps.build-config.outputs.channel_plugin_key }}
+            NEXT_PUBLIC_KICHUL_CHANNEL_PLUGIN_KEY=${{ steps.build-config.outputs.kichul_channel_plugin_key }}
+            CSP_REPORT_ONLY_ENABLED=${{ vars.CSP_REPORT_ONLY_ENABLED || '0' }}
+          cache-from: type=gha,scope=blank-recall-production
+          cache-to: type=gha,mode=max,scope=blank-recall-production
+
+      - name: Verify pushed image architecture
+        shell: bash
+        env:
+          IMAGE_URI: ${{ steps.image.outputs.uri }}
+        run: |
+          set -euo pipefail
+          aws ecr get-login-password --region "$AWS_REGION" \
+            | docker login --username AWS --password-stdin "$ECR_REGISTRY"
+          docker pull --platform linux/amd64 "$IMAGE_URI"
+          platform=$(docker image inspect "$IMAGE_URI" --format '{{.Os}}/{{.Architecture}}')
+          test "$platform" = "linux/amd64"
+          echo "Verified $IMAGE_URI ($platform)"
+
+  deploy:
+    needs: build-image
+    if: github.event_name != 'workflow_dispatch' || inputs.build_only == false
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    env:
+      IMAGE_URI: ${{ needs.build-image.outputs.image_uri }}
+      INSTANCE_ID: i-0123456789abcdef0
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Configure AWS credentials (OIDC, keyless)
+        uses: aws-actions/configure-aws-credentials@v6.2.3
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/app-gha-deploy
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Archive source and upload to S3
+        run: |
+          set -euo pipefail
+          git archive --format=tar.gz -o /tmp/app.tar.gz HEAD
+          aws s3 cp /tmp/app.tar.gz s3://app-uploads-123456789012/deploy/app.tar.gz
+
+      - name: Trigger deploy on EC2 (SSM Run Command)
+        id: ssm
+        shell: bash
+        run: |
+          set -euo pipefail
+          parameters=$(jq -cn \
+            --arg download "aws s3 cp s3://app-uploads-123456789012/deploy/app.tar.gz /tmp/app.tar.gz --region $AWS_REGION" \
+            --arg prepare "sudo mkdir -p /srv/app" \
+            --arg extract "sudo tar xzf /tmp/app.tar.gz -C /srv/app" \
+            --arg deploy "sudo env TARGET_IMAGE=$IMAGE_URI bash /srv/app/scripts/deploy/remote-deploy.sh" \
+            '{commands: [$download, $prepare, $extract, $deploy], executionTimeout: ["900"]}')
+          CMD=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name AWS-RunShellScript \
+            --comment "Deploy ECR image ${GITHUB_SHA::7}" \
+            --parameters "$parameters" \
+            --query 'Command.CommandId' --output text)
+          echo "CommandId=$CMD"
+          echo "command_id=$CMD" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for deployment and print logs
+        run: scripts/deploy/wait-for-ssm.sh "${{ steps.ssm.outputs.command_id }}" "$INSTANCE_ID" 900 10
+
+      # 응답 "모양"을 확인한다(SCRUM-339). 헬스체크는 DB 연결만 보므로
+      # SCRUM-336처럼 200으로 나가는 실패를 못 잡는다 — 목록 자리에 배열이
+      # 왔는지, 없는 id가 404인지까지 봐야 그 부류가 걸린다.
+      - name: Verify API contract
+        run: node scripts/deploy/check-api-contract.mjs https://example.com
